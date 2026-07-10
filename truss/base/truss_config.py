@@ -1,4 +1,5 @@
 import enum
+import ipaddress
 import logging
 import math
 import os
@@ -25,7 +26,7 @@ import yaml
 from pydantic import json_schema
 from pydantic_core import core_schema
 
-from truss.base import constants, custom_types, trt_llm_config, vllm_config
+from truss.base import constants, custom_types, trt_llm_config
 
 # PORT: knative reserved
 # HOSTNAME: set to the pod name by k8s
@@ -91,6 +92,8 @@ class Accelerator(str, enum.Enum):
     H100_40GB = "H100_40GB"
     B200 = "B200"
     L40S = "L40S"
+    RTX_PRO_6000 = "RTX_PRO_6000"
+    B300 = "B300"
 
 
 class AcceleratorSpec(custom_types.ConfigModel):
@@ -149,11 +152,7 @@ class AcceleratorSpec(custom_types.ConfigModel):
         core_schema: pydantic_core.CoreSchema,
         handler: pydantic.GetJsonSchemaHandler,
     ) -> json_schema.JsonSchemaValue:
-        schema = handler(core_schema)
-        schema.update(type="string")
-        schema.pop("properties", None)
-        schema.pop("required", None)
-        return schema
+        return {"anyOf": [{"type": "string"}, {"type": "null"}]}
 
 
 class ModelRepoSourceKind(str, enum.Enum):
@@ -543,6 +542,33 @@ class Weights(pydantic.RootModel[list[WeightsSource]]):
         return self
 
 
+class AutoscalingMetric(pydantic.BaseModel):
+    name: str
+    target: float
+
+
+class AdditionalAutoscalingConfig(pydantic.BaseModel):
+    """Additional autoscaling configuration for in-flight token metrics."""
+
+    metrics: list[AutoscalingMetric] = pydantic.Field(
+        ..., description="List of metric targets for autoscaling."
+    )
+
+
+class BISLLM(custom_types.ConfigModel):
+    """Configuration options for BIS LLM deployments."""
+
+    config: Optional[dict[str, Any]] = pydantic.Field(
+        default=None, description="Configuration options for BIS LLM deployments."
+    )
+    version: str = pydantic.Field(
+        default="", description="The version of the BIS LLM deployment stack."
+    )
+    additional_autoscaling_config: Optional[AdditionalAutoscalingConfig] = (
+        pydantic.Field(default=None, description="Additional autoscaling configuration")
+    )
+
+
 class HealthChecks(custom_types.ConfigModel):
     """Custom health check configuration for your deployments."""
 
@@ -599,6 +625,74 @@ class RemoteSSH(custom_types.ConfigModel):
     )
 
 
+_FQDN_PATTERN = re.compile(
+    r"^(?:[a-zA-Z0-9*](?:[a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?)"
+    r"(?:\.(?:[a-zA-Z0-9*](?:[a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?))*$"
+)
+
+
+def _validate_fqdn(value: str) -> str:
+    if not value:
+        raise ValueError("FQDN entries cannot be empty.")
+    if not _FQDN_PATTERN.match(value):
+        raise ValueError(f"Invalid FQDN '{value}'.")
+    return value
+
+
+def _validate_ip_or_cidr(value: str) -> str:
+    # Bare IP addresses (e.g. "1.2.3.4") are normalized to a /32 CIDR range
+    # at deploy time.
+    try:
+        network = ipaddress.ip_network(value, strict=False)
+    except ValueError as e:
+        raise ValueError(f"Invalid IP or CIDR '{value}': {e}") from e
+    if network.version != 4:
+        raise ValueError(f"Invalid IP or CIDR '{value}': IPv6 is not supported.")
+    return value
+
+
+class EgressRestrictions(custom_types.ConfigModel):
+    """Egress network restrictions for a model version.
+
+    Setting both ``ip_allow_list`` and ``fqdn_allow_list`` to ``null`` or
+    ``[]`` blocks all outbound network egress. Omitting the
+    ``egress_restrictions`` block (or setting it to ``null``) preserves the
+    default behavior of allowing all egress.
+    """
+
+    ip_allow_list: Optional[list[str]] = pydantic.Field(
+        default=None,
+        description=(
+            "Allowed outbound IPv4 addresses or CIDR ranges. Use null or [] "
+            "alongside an equally restrictive fqdn_allow_list to block all "
+            "egress."
+        ),
+        examples=[["1.1.1.1", "8.8.8.8/32"]],
+    )
+    fqdn_allow_list: Optional[list[str]] = pydantic.Field(
+        default=None,
+        description=(
+            "Allowed outbound fully-qualified domain names. Supports "
+            "wildcards: '*' may appear anywhere in a label."
+        ),
+        examples=[["*.baseten.co", "huggingface.co"]],
+    )
+
+    @pydantic.field_validator("ip_allow_list")
+    @classmethod
+    def _validate_ip_allow_list(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        return [_validate_ip_or_cidr(entry) for entry in v]
+
+    @pydantic.field_validator("fqdn_allow_list")
+    @classmethod
+    def _validate_fqdn_allow_list(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        return [_validate_fqdn(entry) for entry in v]
+
+
 class Runtime(custom_types.ConfigModel):
     """Runtime settings for your model instance."""
 
@@ -632,6 +726,13 @@ class Runtime(custom_types.ConfigModel):
     remote_ssh: RemoteSSH = pydantic.Field(
         default_factory=RemoteSSH,
         description="Configuration for SSH access to running model instances.",
+    )
+    egress_restrictions: Optional[EgressRestrictions] = pydantic.Field(
+        default=None,
+        description=(
+            "Egress network restrictions for the model version. When unset, "
+            "all egress is allowed (default)."
+        ),
     )
     truss_server_version_override: Optional[str] = pydantic.Field(
         None,
@@ -1061,6 +1162,22 @@ class CheckpointList(custom_types.ConfigModel):
     artifact_references: list[TrainingArtifactReference] = pydantic.Field(
         default_factory=list
     )
+    loops_checkpoint_ids: list[str] = pydantic.Field(
+        default_factory=list,
+        description=(
+            "Loops checkpoint IDs to deploy. Mutually exclusive with artifact_references."
+        ),
+    )
+
+    @pydantic.model_validator(mode="after")
+    def _no_mixing(self) -> "CheckpointList":
+        if self.artifact_references and self.loops_checkpoint_ids:
+            raise ValueError(
+                "Cannot mix training job checkpoints and loops checkpoints in "
+                "the same deploy. Use either artifact_references / checkpoints "
+                "or loops_checkpoint_ids, not both."
+            )
+        return self
 
 
 # TODO: remove just use normal python version instead of this.
@@ -1174,15 +1291,16 @@ class TrussConfig(custom_types.ConfigModel):
         default=None,
         description="TensorRT-LLM configuration for optimized LLM inference.",
     )
-    vllm: Optional[vllm_config.VLLMConfiguration] = pydantic.Field(
-        default=None,
-        description="vLLM configuration for serving models with the vLLM inference engine.",
-    )
 
     # deploying from checkpoint
     training_checkpoints: Optional[CheckpointList] = pydantic.Field(
         default=None,
         description="Configuration for deploying from training checkpoints.",
+    )
+
+    bis_llm: Optional[BISLLM] = pydantic.Field(
+        default=None,
+        description="Configuration options for BIS LLM deployments. This field may change in the future.",
     )
 
     # Internal / Legacy.
@@ -1347,13 +1465,34 @@ class TrussConfig(custom_types.ConfigModel):
         return v
 
     @pydantic.model_validator(mode="after")
-    def _validate_vllm(self) -> "TrussConfig":
-        if self.vllm is not None:
-            if self.trt_llm is not None:
-                raise ValueError(
-                    "vllm and trt_llm cannot both be configured at the same time."
-                )
+    def _validate_remote_ssh(self) -> "TrussConfig":
+        if (
+            self.runtime.remote_ssh.enabled
+            and self.docker_server is not None
+            and self.docker_server.run_as_user_id is not None
+        ):
+            raise ValueError(
+                "remote_ssh.enabled is not compatible with "
+                "docker_server.run_as_user_id. SSH requires the default "
+                "'app' user (uid 60000)."
+            )
         return self
+
+    @pydantic.model_validator(mode="after")
+    def _validate_config(self) -> "TrussConfig":
+        if self.requirements and self.requirements_file:
+            raise ValueError(
+                "Please ensure that only one of `requirements` and `requirements_file` is specified"
+            )
+        if self.model_cache.models and self.weights.sources:
+            raise ValueError(
+                "Please ensure that only one of `model_cache` and `weights` is specified"
+            )
+        return self
+
+    @pydantic.field_validator("cache_internal", mode="before")
+    def _default_cache_internal_if_none(cls, v: Any) -> CacheInternal:
+        return CacheInternal([]) if v is None else v
 
     @pydantic.model_validator(mode="after")
     def _validate_trt_llm_resources(self) -> "TrussConfig":
@@ -1369,23 +1508,6 @@ class TrussConfig(custom_types.ConfigModel):
             return None
         exclude_unset = bool(info.context and "verbose" in info.context)
         return trt_llm.model_dump(exclude_unset=exclude_unset)
-
-    @pydantic.field_serializer("vllm")
-    def _serialize_vllm(
-        self,
-        vllm: Optional[vllm_config.VLLMConfiguration],
-        info: core_schema.FieldSerializationInfo,
-    ) -> Optional[dict[str, Any]]:
-        if not vllm:
-            return None
-        return vllm.model_dump()
-
-    # NB(nikhil): clear_runtime_fields will remove all runtime specific fields from the config so
-    # we can more optimally detect whether a new image build is needed.
-    def clear_runtime_fields(self) -> None:
-        self.training_checkpoints = None
-        self.environment_variables = {}
-        self.weights = Weights([])
 
     def _detect_requirements_file_type(self) -> RequirementsFileType:
         if not self.requirements_file:

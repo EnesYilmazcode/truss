@@ -14,6 +14,7 @@ import rich
 from InquirerPy import inquirer
 from rich.text import Text
 
+from truss.cli import remote_cli
 from truss.cli.train import common, deploy_checkpoints
 from truss.cli.train.metrics_watcher import MetricsWatcher
 from truss.cli.train.types import (
@@ -25,7 +26,7 @@ from truss.cli.utils import common as cli_common
 from truss.cli.utils.output import console
 from truss.remote.baseten.remote import BasetenRemote
 from truss_train import loader
-from truss_train.definitions import DeployCheckpointsConfig
+from truss_train.definitions import CheckpointList, DeployCheckpointsConfig
 
 QUEUED_JOB_STATUSES = ["TRAINING_JOB_PENDING"]
 
@@ -79,10 +80,12 @@ def _get_active_job(
     remote_provider: BasetenRemote, project_id: Optional[str], job_id: Optional[str]
 ) -> dict:
     jobs = remote_provider.api.search_training_jobs(
-        statuses=ACTIVE_JOB_STATUSES, project_id=project_id, job_id=job_id
+        statuses=QUEUED_JOB_STATUSES + ACTIVE_JOB_STATUSES,
+        project_id=project_id,
+        job_id=job_id,
     )
     if not jobs:
-        raise click.UsageError("No running jobs found.")
+        raise click.UsageError("No queued or running jobs found.")
     if len(jobs) > 1:
         display_training_jobs(
             jobs, remote_provider.remote_url, title="Active Training Jobs"
@@ -154,6 +157,19 @@ def recreate_training_job(
     job_id = job["id"]
     job_resp = remote_provider.api.recreate_training_job(project_id, job_id)  # type: ignore
     return job_resp
+
+
+def update_training_job(
+    remote_provider: BasetenRemote, job_id: str, *, priority: Optional[int] = None
+) -> Dict[str, Any]:
+    if priority is None:
+        raise ValueError("At least one field to update must be provided.")
+    job = _get_job_by_job_id(remote_provider, job_id)
+    project_id = job["training_project"]["id"]
+    job_id = job["id"]
+    return remote_provider.api.update_training_job(
+        project_id, job_id, priority=priority
+    )
 
 
 def display_training_projects(projects: list[dict], remote_url: str) -> None:
@@ -281,10 +297,10 @@ def view_training_details(
 
 def stop_all_jobs(remote_provider: BasetenRemote, project_id: Optional[str]):
     active_jobs = remote_provider.api.search_training_jobs(
-        project_id=project_id, statuses=ACTIVE_JOB_STATUSES
+        project_id=project_id, statuses=QUEUED_JOB_STATUSES + ACTIVE_JOB_STATUSES
     )
     if not active_jobs:
-        console.print("No active jobs found.", style="yellow")
+        console.print("No queued or active jobs found.", style="yellow")
         return
     confirm = inquirer.confirm(
         message=f"Are you sure you want to stop {len(active_jobs)} active jobs?",
@@ -311,13 +327,35 @@ def view_training_job_metrics(
 def create_model_version_from_inference_template(
     remote_provider: BasetenRemote, args: DeployCheckpointArgs
 ) -> DeploySuccessResult:
+    if args.deploy_config_path and args.checkpoint_ids:
+        raise click.UsageError(
+            "--checkpoint-ids cannot be combined with --config. "
+            "Pick one source of checkpoint identifiers."
+        )
+
+    if args.checkpoint_ids:
+        config = DeployCheckpointsConfig(
+            checkpoint_details=CheckpointList(loops_checkpoint_ids=args.checkpoint_ids)
+        )
+        return deploy_checkpoints.create_model_version_from_inference_template(
+            remote_provider,
+            config,
+            args.project_id,
+            args.job_id,
+            args.run_id,
+            args.dry_run,
+            args.is_loops_command,
+        )
+
     if not args.deploy_config_path:
         return deploy_checkpoints.create_model_version_from_inference_template(
             remote_provider,
             DeployCheckpointsConfig(),
             args.project_id,
             args.job_id,
+            args.run_id,
             args.dry_run,
+            args.is_loops_command,
         )
     # User provided a checkpoint deploy config file
     with loader.import_deploy_checkpoints_config(
@@ -328,8 +366,34 @@ def create_model_version_from_inference_template(
             checkpoint_deploy,
             args.project_id,
             args.job_id,
+            args.run_id,
             args.dry_run,
+            args.is_loops_command,
         )
+
+
+def write_truss_config(
+    result: DeploySuccessResult, truss_config_output_dir: Optional[str], dry_run: bool
+) -> None:
+    if not result.truss_config:
+        return
+    datestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder_name = (
+        f"{result.model_version.name}_{result.model_version.id}"
+        if result.model_version
+        else f"dry_run_{datestamp}"
+    )
+    output_dir_str = truss_config_output_dir or f"truss_configs/{folder_name}"
+    output_dir = Path(output_dir_str)
+    output_path = output_dir / "config.yaml"
+    os.makedirs(output_dir, exist_ok=True)
+    console.print(f"Writing truss config to {output_path}", style="yellow")
+    console.print(f"👀 Run `cat {output_path}` to view the truss config", style="green")
+    if dry_run:
+        console.print(
+            f"🚀 Run `cd {output_dir} && truss push` to deploy the truss", style="green"
+        )
+    result.truss_config.write_to_yaml_file(output_path)
 
 
 def _get_checkpoint_names(
@@ -345,6 +409,15 @@ def print_deploy_checkpoints_success_message(
     checkpoint_deploy_config: DeployCheckpointsConfigComplete,
 ):
     checkpoint_names = _get_checkpoint_names(checkpoint_deploy_config)
+    if not checkpoint_names:
+        # Loops checkpoint deploys reference checkpoints by ID; the client
+        # doesn't know each name without an extra API call. Skip the
+        # name-specific guidance.
+        console.print(
+            Text("\nDeployment succeeded. Set the `model` parameter on each "),
+            Text("request to the Loops checkpoint name (e.g. `step-100`)."),
+        )
+        return
     console.print(
         Text("\nTo run the model"),
         Text("ensure your `model` parameter is set to one of"),
@@ -727,31 +800,69 @@ def view_cache_summary_by_project(
 
 
 def display_training_capacity(remote_provider: BasetenRemote) -> None:
-    """Fetch and display GPU capacity limits and usage for the organization."""
-    gpu_capacities = remote_provider.api.get_training_capacity()
+    """Fetch and display org- and team-level GPU capacity limits and usage."""
+    capacity = remote_provider.api.get_training_capacity()
+    gpu_capacities = capacity.get("gpu_capacities", [])
+    team_gpu_capacities = capacity.get("team_gpu_capacities", [])
 
-    table = rich.table.Table(
-        show_header=True,
-        header_style="bold magenta",
-        title="Training GPU Capacity",
-        box=rich.table.box.ROUNDED,
-        border_style="blue",
-    )
-    table.add_column("GPU Type", style="cyan")
-    table.add_column("Baseline", justify="right")
-    table.add_column("Limit", justify="right")
-    table.add_column("Usage", justify="right")
-
-    if not gpu_capacities:
+    if not gpu_capacities and not team_gpu_capacities:
         console.print("No Training GPU capacity limits.")
         return
 
-    for item in gpu_capacities:
-        table.add_row(
-            item.get("gpu_type", ""),
-            str(item.get("baseline", 0)),
-            str(item.get("limit", 0)),
-            str(item.get("usage_count", 0)),
+    if gpu_capacities:
+        org_table = rich.table.Table(
+            show_header=True,
+            header_style="bold magenta",
+            title="Training GPU Capacity",
+            box=rich.table.box.ROUNDED,
+            border_style="blue",
         )
+        org_table.add_column("GPU Type", style="cyan")
+        org_table.add_column("Baseline", justify="right")
+        org_table.add_column("Limit", justify="right")
+        org_table.add_column("Usage", justify="right")
+        for item in gpu_capacities:
+            org_table.add_row(
+                item.get("gpu_type", ""),
+                str(item.get("baseline", 0)),
+                str(item.get("limit", 0)),
+                str(item.get("usage_count", 0)),
+            )
+        console.print(org_table)
 
-    console.print(table)
+    if team_gpu_capacities:
+        team_table = rich.table.Table(
+            show_header=True,
+            header_style="bold magenta",
+            title="Team Training GPU Capacity",
+            box=rich.table.box.ROUNDED,
+            border_style="blue",
+        )
+        team_table.add_column("Team", style="cyan")
+        team_table.add_column("GPU Type", style="cyan")
+        team_table.add_column("Limit", justify="right")
+        team_table.add_column("Usage", justify="right")
+        for item in team_gpu_capacities:
+            team_table.add_row(
+                item.get("team_name", ""),
+                item.get("gpu_type", ""),
+                str(item.get("limit", 0)),
+                str(item.get("usage_count", 0)),
+            )
+        console.print(team_table)
+
+
+def update_team_training_gpu_capacity(
+    remote_provider: BasetenRemote, team_name: str, gpu_type: str, capacity: int
+) -> Dict[str, Any]:
+    """Set the max concurrent GPUs of a given type a team may use. Org-admin only."""
+    existing_teams = remote_provider.api.get_teams()
+    team = existing_teams.get(team_name)
+    if team is None:
+        raise click.ClickException(
+            f"Team '{team_name}' does not exist. "
+            f"Available teams: {remote_cli.format_available_teams(existing_teams)}"
+        )
+    return remote_provider.api.update_team_training_gpu_capacity(
+        team_id=team.id, gpu_type=gpu_type, max_gpus=capacity
+    )

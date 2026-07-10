@@ -90,6 +90,11 @@ from truss.util.path import (
 
 BUILD_SERVER_DIR_NAME = "server"
 BUILD_CONTROL_SERVER_DIR_NAME = "control"
+# The shared serving/training package is copied under a namespaced name in the
+# inference server so it lands at /app/_truss_shared and does not shadow a
+# user's own top-level `shared` package. The control server keeps the original
+# name since no user code runs in that process.
+INFERENCE_SERVER_SHARED_DIR_NAME = "_truss_shared"
 BUILD_SERVER_EXTENSIONS_PATH = "extensions"
 BUILD_CHAINS_DIR_NAME = "truss_chains"
 BUILD_TRUSS_DIR_NAME = "truss"
@@ -105,6 +110,86 @@ CLOUD_BUCKET_CACHE = MODEL_CACHE_PATH
 
 HF_SOURCE_DIR = Path("./root/.cache/huggingface/hub/")
 HF_CACHE_DIR = Path("/root/.cache/huggingface/hub/")
+
+_DEFAULT_APT_MIRROR_URL = "mirror://mirrors.ubuntu.com/US.txt"
+
+_CACHE_MOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _resolve_apt_mirror_url() -> str:
+    return os.getenv("BT_APT_MIRROR_URL") or _DEFAULT_APT_MIRROR_URL
+
+
+def _resolve_cache_mount_id() -> Optional[str]:
+    """Return the BuildKit cache mount id from `TRUSS_CACHE_MOUNT_ID`, or None.
+
+    Callers (typically the platform build orchestrator) are expected to set
+    this to a value that namespaces the cache appropriately (e.g. per-org or
+    per-tenant) so cache mounts don't collide across unrelated builds. We
+    restrict the value to `[A-Za-z0-9_-]+` because it's interpolated into
+    `--mount=type=cache,id=...` flags; permitting commas, spaces, or `=`
+    would allow injection of additional mount options.
+    """
+    raw = os.getenv("TRUSS_CACHE_MOUNT_ID") or None
+    if raw is None:
+        return None
+    if not _CACHE_MOUNT_ID_RE.match(raw):
+        raise ValueError(
+            f"TRUSS_CACHE_MOUNT_ID must match {_CACHE_MOUNT_ID_RE.pattern}, got {raw!r}"
+        )
+    return raw
+
+
+def _build_cache_mount_template_vars(cache_mount_id: Optional[str]) -> Dict[str, str]:
+    """Compute Jinja variables for BuildKit cache mounts.
+
+    When `cache_mount_id` is set, returns `--mount=type=cache` fragments to
+    splice before apt/pip/uv installs and an empty `py_no_cache_dir`. When
+    unset, returns empty fragments and ` --no-cache-dir` so the rendered
+    Dockerfile is byte-identical to the pre-caching behavior. The cache id
+    is baked in here because BuildKit does not expand env/build args inside
+    `--mount` `id=` fields. Each non-empty fragment includes a trailing
+    space so callers can splice them immediately before the next token, eg
+    `RUN {{ apt_cache_mount }}apt-get ...`.
+    """
+    if not cache_mount_id:
+        return {
+            "apt_cache_mount": "",
+            "pip_cache_mount": "",
+            "uv_cache_mount": "",
+            "py_no_cache_dir": " --no-cache-dir",
+        }
+    apt_mount = (
+        f"--mount=type=cache,id=truss-apt-cache-{cache_mount_id},"
+        f"target=/var/cache/apt,sharing=locked "
+        f"--mount=type=cache,id=truss-apt-lib-{cache_mount_id},"
+        f"target=/var/lib/apt,sharing=locked "
+    )
+    pip_mount = (
+        f"--mount=type=cache,id=truss-pip-{cache_mount_id},"
+        f"target=/root/.cache/pip,sharing=locked "
+    )
+    uv_mount = (
+        f"--mount=type=cache,id=truss-uv-{cache_mount_id},target=/root/.cache/uv "
+    )
+    return {
+        "apt_cache_mount": apt_mount,
+        "pip_cache_mount": pip_mount,
+        "uv_cache_mount": uv_mount,
+        "py_no_cache_dir": "",
+    }
+
+
+def _is_docker_server_build(config: TrussConfig) -> bool:
+    return config.docker_server is not None and not config.docker_server.no_build
+
+
+def _docker_server_slim_enabled() -> bool:
+    return os.getenv("BT_USE_DOCKER_SERVER_SLIM", "").strip().lower() == "true"
+
+
+def _should_use_docker_server_slim(config: TrussConfig) -> bool:
+    return _is_docker_server_build(config) and _docker_server_slim_enabled()
 
 
 class RemoteCache(ABC):
@@ -676,9 +761,8 @@ class ServingImageBuilder(ImageBuilder):
                 else:
                     self.prepare_trtllm_decoder_build_dir(build_dir=build_dir)
 
-        if (
-            config.docker_server is not None
-            and config.docker_server.no_build is not True
+        if _is_docker_server_build(config) and not _should_use_docker_server_slim(
+            config
         ):
             self._copy_into_build_dir(
                 TEMPLATES_DIR / "docker_server_requirements.txt",
@@ -690,7 +774,6 @@ class ServingImageBuilder(ImageBuilder):
 
             generate_docker_server_supervisord_config(build_dir, config)
 
-            # Copy event listener script
             event_listener_script = (
                 TEMPLATES_DIR / "docker_server" / "event_listener.py"
             )
@@ -739,7 +822,7 @@ class ServingImageBuilder(ImageBuilder):
         self._copy_into_build_dir(
             SHARED_SERVING_AND_TRAINING_CODE_DIR,
             build_dir,
-            BUILD_SERVER_DIR_NAME + "/" + SHARED_SERVING_AND_TRAINING_CODE_DIR_NAME,
+            BUILD_SERVER_DIR_NAME + "/" + INFERENCE_SERVER_SHARED_DIR_NAME,
         )
 
         # Copy control server code
@@ -867,18 +950,12 @@ class ServingImageBuilder(ImageBuilder):
             )
 
     def _setup_build_hash_directory(self, build_dir: Path) -> None:
+        # Snapshot the build context; its hash determines whether the image needs to be
+        # rebuilt. We hash the full config, so any config change triggers a rebuild.
         build_hash_path = build_dir / "build_hash"
         if build_hash_path.exists():
             shutil.rmtree(build_hash_path)
         shutil.copytree(build_dir, build_hash_path)
-
-        # Clear runtime attributes, which will produce a sanitized copy of the original TrussConfig,
-        # used to determine if we need to rebuild the image or not.
-        config_file_path = build_hash_path / "config.yaml"
-        if config_file_path.exists():
-            truss_config = TrussConfig.from_yaml(config_file_path)
-            truss_config.clear_runtime_fields()
-            truss_config.write_to_yaml_file(config_file_path)
 
     def _filter_reserved_environment_variables(
         self, config: TrussConfig
@@ -953,6 +1030,8 @@ class ServingImageBuilder(ImageBuilder):
         else:
             run_as_user_id = 0
 
+        cache_mount_id = _resolve_cache_mount_id()
+
         dockerfile_contents = dockerfile_template.render(
             should_install_server_requirements=should_install_server_requirements,
             base_image_name_and_tag=base_image_name_and_tag,
@@ -990,6 +1069,10 @@ class ServingImageBuilder(ImageBuilder):
             use_local_src=config.use_local_src,
             passthrough_environment_variables=passthrough_environment_variables,
             run_as_user_id=run_as_user_id,
+            apt_mirror_url=_resolve_apt_mirror_url(),
+            cache_mount_id=cache_mount_id,
+            **_build_cache_mount_template_vars(cache_mount_id),
+            docker_server_slim=_should_use_docker_server_slim(config),
             **FILENAME_CONSTANTS_MAP,
         )
         # Consolidate repeated empty lines to single empty lines.

@@ -70,6 +70,13 @@ class _BasetenNamedCheckpoint(_CheckpointBase):
     typ: Literal["baseten_named_checkpoint"] = "baseten_named_checkpoint"
 
 
+class _LoopsCheckpoint(_CheckpointBase):
+    run_id: str
+    checkpoint_name: str
+    target: Literal["trainer", "sampler"] = "trainer"
+    typ: Literal["loops_checkpoint"] = "loops_checkpoint"
+
+
 class BasetenCheckpoint:
     @staticmethod
     def from_latest_checkpoint(
@@ -86,11 +93,25 @@ class BasetenCheckpoint:
         return _BasetenNamedCheckpoint(checkpoint_name=checkpoint_name, job_id=job_id)
 
 
+class LoopsCheckpoint:
+    @staticmethod
+    def from_checkpoint(
+        run_id: str,
+        checkpoint_name: str,
+        target: Literal["trainer", "sampler"] = "trainer",
+    ) -> _LoopsCheckpoint:
+        """Load a checkpoint from a Loops run. ``target`` selects 'trainer'
+        (full training state, the default) or 'sampler' (inference weights)."""
+        return _LoopsCheckpoint(
+            run_id=run_id, checkpoint_name=checkpoint_name, target=target
+        )
+
+
 class LoadCheckpointConfig(custom_types.SafeModelNoExtra):
     enabled: bool = False
-    checkpoints: List[Union[_BasetenLatestCheckpoint, _BasetenNamedCheckpoint]] = [
-        _BasetenLatestCheckpoint()
-    ]
+    checkpoints: List[
+        Union[_BasetenLatestCheckpoint, _BasetenNamedCheckpoint, _LoopsCheckpoint]
+    ] = [_BasetenLatestCheckpoint()]
     download_folder: str = constants.DEFAULT_TRAINING_CHECKPOINT_FOLDER
 
 
@@ -274,6 +295,17 @@ class CheckpointList(custom_types.SafeModelNoExtra):
     download_folder: str = truss_config.DEFAULT_TRAINING_CHECKPOINT_FOLDER
     base_model_id: Optional[str] = None
     checkpoints: List[Checkpoint] = []
+    loops_checkpoint_ids: List[str] = []
+
+    @model_validator(mode="after")
+    def _no_mixing(self) -> "CheckpointList":
+        if self.checkpoints and self.loops_checkpoint_ids:
+            raise ValueError(
+                "Cannot mix training job checkpoints and loops checkpoints in "
+                "the same deploy. Use either checkpoints or "
+                "loops_checkpoint_ids, not both."
+            )
+        return self
 
     def to_truss_config(self) -> truss_config.CheckpointList:
         artifact_references: List[truss_config.TrainingArtifactReference] = [
@@ -282,6 +314,7 @@ class CheckpointList(custom_types.SafeModelNoExtra):
         return truss_config.CheckpointList(
             download_folder=self.download_folder,
             artifact_references=artifact_references,
+            loops_checkpoint_ids=self.loops_checkpoint_ids,
         )
 
 
